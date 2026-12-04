@@ -462,8 +462,148 @@ func TestLoadConfigDefaultsAndInfrastructureOverrides(t *testing.T) {
 	t.Setenv("WEB_DIR", "/srv/sample-ui")
 	t.Setenv("STATE_PATH", "/srv/sample-data/state.json")
 	t.Setenv("LISTEN_ADDR", "127.0.0.1:18080")
+	t.Setenv("OPENBOT_WEBHOOK_URL", " https://signal.openbot.run/v1/webhooks/sample ")
+	t.Setenv("OPENBOT_WEBHOOK_SECRET", " SENTINEL-openbot-secret ")
 	c = loadConfig()
-	if c.WebDir != "/srv/sample-ui" || c.StatePath != "/srv/sample-data/state.json" || c.ListenAddr != "127.0.0.1:18080" {
+	if c.WebDir != "/srv/sample-ui" || c.StatePath != "/srv/sample-data/state.json" || c.ListenAddr != "127.0.0.1:18080" || c.OpenBotWebhookURL != "https://signal.openbot.run/v1/webhooks/sample" || c.OpenBotWebhookSecret != "SENTINEL-openbot-secret" {
 		t.Fatal("overrides", c)
 	}
+}
+
+func directMessageBody(chatID string, fromMe, isGroup bool, text string) string {
+	b, _ := json.Marshal(map[string]any{
+		"id":          testEventID,
+		"event":       "whatsapp.message.received",
+		"instance_id": testInstance,
+		"message": map[string]any{
+			"messageid":        "msg-dm-1",
+			"chatid":           chatID,
+			"sender":           chatID,
+			"senderName":       "Clinica Teste",
+			"text":             text,
+			"isGroup":          isGroup,
+			"fromMe":           fromMe,
+			"messageType":      "text",
+			"messageTimestamp": 1760400000000,
+		},
+	})
+	return string(b)
+}
+
+func TestWebhookForwardsDirectMessageToOpenBot(t *testing.T) {
+	h := newHarness(t)
+	openbotURL := "https://signal.openbot.run/v1/webhooks/sample-ewz"
+	openbotSecret := "SENTINEL-openbot-webhook-secret-0123456789"
+	h.app.cfg.OpenBotWebhookURL = openbotURL
+	h.app.cfg.OpenBotWebhookSecret = openbotSecret
+
+	var gotReq *http.Request
+	var gotBody []byte
+	h.up.hook = func(r *http.Request) (*http.Response, bool) {
+		if r.URL.String() != openbotURL {
+			return nil, false
+		}
+		gotReq = r.Clone(context.Background())
+		gotBody, _ = io.ReadAll(r.Body)
+		return testResponse(202, `{"ok":true}`), true
+	}
+
+	w := h.webhook(directMessageBody("5562982373455@s.whatsapp.net", false, false, "Oi, quero saber mais"), h.clock.now())
+	if w.Code != 202 {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"openbot_forwarded":true`) {
+		t.Fatalf("unexpected response body: %s", w.Body.String())
+	}
+	if gotReq == nil {
+		t.Fatal("expected request to OpenBot webhook")
+	}
+	ts := gotReq.Header.Get("x-openbot-timestamp")
+	did := gotReq.Header.Get("x-openbot-delivery-id")
+	sig := gotReq.Header.Get("x-openbot-signature")
+	if ts != strconv.FormatInt(h.clock.now().UTC().Unix(), 10) || did != "grapnel-"+testEventID {
+		t.Fatalf("headers mismatch ts=%q did=%q", ts, did)
+	}
+	mac := hmac.New(sha256.New, []byte(openbotSecret))
+	mac.Write([]byte(ts + "." + did + "."))
+	mac.Write(gotBody)
+	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if sig != wantSig {
+		t.Fatalf("signature mismatch got=%q want=%q", sig, wantSig)
+	}
+	var forwarded struct {
+		Type       string `json:"type"`
+		OccurredAt string `json:"occurredAt"`
+		Data       struct {
+			ID         string         `json:"id"`
+			InstanceID string         `json:"instance_id"`
+			Message    map[string]any `json:"message"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(gotBody, &forwarded); err != nil {
+		t.Fatal(err)
+	}
+	if forwarded.Type != "whatsapp.message.received" || forwarded.Data.ID != testEventID || forwarded.Data.InstanceID != testInstance {
+		t.Fatalf("unexpected envelope: %+v", forwarded)
+	}
+	if forwarded.Data.Message["chatid"] != "5562982373455@s.whatsapp.net" || forwarded.Data.Message["text"] != "Oi, quero saber mais" || forwarded.Data.Message["senderName"] != "Clinica Teste" {
+		t.Fatalf("message fields not preserved: %+v", forwarded.Data.Message)
+	}
+}
+
+func TestWebhookDirectMessageFiltersAndErrors(t *testing.T) {
+	openbotURL := "https://signal.openbot.run/v1/webhooks/sample-ewz"
+	openbotSecret := "SENTINEL-openbot-webhook-secret-0123456789"
+
+	t.Run("ignores fromMe, group, wrong instance and unconfigured", func(t *testing.T) {
+		h := newHarness(t)
+		h.app.cfg.OpenBotWebhookURL = openbotURL
+		h.app.cfg.OpenBotWebhookSecret = openbotSecret
+		hits := 0
+		h.up.hook = func(r *http.Request) (*http.Response, bool) {
+			if r.URL.String() == openbotURL {
+				hits++
+				return testResponse(202, `{}`), true
+			}
+			return nil, false
+		}
+		cases := []string{
+			directMessageBody("5562982373455@s.whatsapp.net", true, false, "minha msg"),
+			directMessageBody(testGroup, false, true, "grupo"),
+			directMessageBody(testGroup, false, false, "chatid de grupo"),
+			strings.Replace(directMessageBody("5562982373455@s.whatsapp.net", false, false, "oi"), testInstance, "99999999-2222-4333-8444-555555555555", 1),
+			commandBody(testGroup, false),
+		}
+		for _, body := range cases {
+			if w := h.webhook(body, h.clock.now()); w.Code != 202 {
+				t.Fatalf("expected 202, got %d: %s", w.Code, w.Body.String())
+			}
+		}
+		h.app.cfg.OpenBotWebhookSecret = ""
+		if w := h.webhook(directMessageBody("5562982373455@s.whatsapp.net", false, false, "sem segredo"), h.clock.now()); w.Code != 202 {
+			t.Fatalf("expected 202 when unconfigured, got %d", w.Code)
+		}
+		if hits != 0 {
+			t.Fatalf("expected 0 forwards, got %d", hits)
+		}
+	})
+
+	t.Run("returns 502 on openbot error without leaking secret", func(t *testing.T) {
+		h := newHarness(t)
+		h.app.cfg.OpenBotWebhookURL = openbotURL
+		h.app.cfg.OpenBotWebhookSecret = openbotSecret
+		h.up.hook = func(r *http.Request) (*http.Response, bool) {
+			if r.URL.String() == openbotURL {
+				return testResponse(503, `{"error":"busy"}`), true
+			}
+			return nil, false
+		}
+		w := h.webhook(directMessageBody("5562982373455@s.whatsapp.net", false, false, "oi"), h.clock.now())
+		if w.Code != 502 {
+			t.Fatalf("expected 502, got %d: %s", w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), openbotSecret) || strings.Contains(w.Body.String(), openbotURL) {
+			t.Fatalf("leaked secret or url in response: %s", w.Body.String())
+		}
+	})
 }

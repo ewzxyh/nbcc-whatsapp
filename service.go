@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -11,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -267,24 +269,101 @@ func (a *App) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var event struct {
-		ID         string       `json:"id"`
-		Event      string       `json:"event"`
-		InstanceID string       `json:"instance_id"`
-		Message    groupMessage `json:"message"`
+		ID         string          `json:"id"`
+		Event      string          `json:"event"`
+		InstanceID string          `json:"instance_id"`
+		Message    json.RawMessage `json:"message"`
 	}
 	if json.Unmarshal(body, &event) != nil || !uuidPattern.MatchString(event.ID) || event.ID != r.Header.Get("X-Grapnel-Event-Id") {
 		jsonResponse(w, 400, map[string]string{"error": "invalid webhook event"})
 		return
 	}
-	match := event.Event == "whatsapp.group.message.received" && s.GrapnelInstanceID != "" && event.InstanceID == s.GrapnelInstanceID && s.GrapnelGroupJID != "" && event.Message.ChatID == s.GrapnelGroupJID && event.Message.IsGroup && event.Message.FromMe != nil && event.Message.ID != "" && len(event.Message.ID) <= 255 && event.Message.Timestamp >= 0 && event.Message.Timestamp <= a.now().Add(time.Minute).UnixMilli() && strings.EqualFold(strings.TrimSpace(event.Message.Text), "#NBCC")
+	var msg groupMessage
+	if len(event.Message) > 0 && json.Unmarshal(event.Message, &msg) != nil {
+		jsonResponse(w, 400, map[string]string{"error": "invalid webhook event"})
+		return
+	}
+	match := event.Event == "whatsapp.group.message.received" && s.GrapnelInstanceID != "" && event.InstanceID == s.GrapnelInstanceID && s.GrapnelGroupJID != "" && msg.ChatID == s.GrapnelGroupJID && msg.IsGroup && msg.FromMe != nil && msg.ID != "" && len(msg.ID) <= 255 && msg.Timestamp >= 0 && msg.Timestamp <= a.now().Add(time.Minute).UnixMilli() && strings.EqualFold(strings.TrimSpace(msg.Text), "#NBCC")
 	if match {
 		// Persist before acknowledgement. Disabled commands are suppressed, never replayed later.
-		if err = a.command(event.Message, s); err != nil {
+		if err = a.command(msg, s); err != nil {
 			jsonResponse(w, 503, map[string]string{"error": "cannot persist webhook"})
 			return
 		}
 	}
+	forwardDM := event.Event == "whatsapp.message.received" &&
+		a.cfg.OpenBotWebhookURL != "" && a.cfg.OpenBotWebhookSecret != "" &&
+		s.GrapnelInstanceID != "" && event.InstanceID == s.GrapnelInstanceID &&
+		!msg.IsGroup && !strings.HasSuffix(strings.ToLower(msg.ChatID), "@g.us") &&
+		msg.FromMe != nil && !*msg.FromMe &&
+		msg.ChatID != "" && msg.ID != "" && len(msg.ID) <= 255 &&
+		msg.Timestamp >= 0 && msg.Timestamp <= a.now().Add(time.Minute).UnixMilli()
+	if forwardDM {
+		if err = a.forwardDirectMessageToOpenBot(r.Context(), event.ID, event.InstanceID, event.Message); err != nil {
+			a.errs.note("openbot forward", err)
+			jsonResponse(w, 502, map[string]string{"error": "openbot forward failed"})
+			return
+		}
+		jsonResponse(w, 202, map[string]any{"received": true, "command_matched": false, "openbot_forwarded": true, "send_enabled": s.SendEnabled})
+		return
+	}
 	jsonResponse(w, 202, map[string]any{"received": true, "command_matched": match, "send_enabled": s.SendEnabled})
+}
+
+// forwardDirectMessageToOpenBot signs and forwards a verified Grapnel direct-message event to OpenBot.
+// Errors are generic and never include the destination URL, secret or raw message content.
+func (a *App) forwardDirectMessageToOpenBot(ctx context.Context, eventID, instanceID string, rawMessage json.RawMessage) error {
+	u, err := url.Parse(a.cfg.OpenBotWebhookURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return errors.New("invalid OpenBot webhook URL")
+	}
+	now := a.now().UTC()
+	payload := struct {
+		Type       string `json:"type"`
+		OccurredAt string `json:"occurredAt"`
+		Data       struct {
+			ID         string          `json:"id"`
+			InstanceID string          `json:"instance_id"`
+			Message    json.RawMessage `json:"message"`
+		} `json:"data"`
+	}{
+		Type:       "whatsapp.message.received",
+		OccurredAt: now.Format(time.RFC3339),
+	}
+	payload.Data.ID = eventID
+	payload.Data.InstanceID = instanceID
+	payload.Data.Message = rawMessage
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return errors.New("cannot encode OpenBot webhook payload")
+	}
+	ts := strconv.FormatInt(now.Unix(), 10)
+	deliveryID := "grapnel-" + strings.ToLower(eventID)
+	mac := hmac.New(sha256.New, []byte(a.cfg.OpenBotWebhookSecret))
+	mac.Write([]byte(ts + "." + deliveryID + "."))
+	mac.Write(body)
+	sig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, a.cfg.OpenBotWebhookURL, bytes.NewReader(body))
+	if err != nil {
+		return errors.New("invalid OpenBot webhook request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-openbot-timestamp", ts)
+	req.Header.Set("x-openbot-delivery-id", deliveryID)
+	req.Header.Set("x-openbot-signature", sig)
+	res, err := a.client.Do(req)
+	if err != nil {
+		return errors.New("OpenBot webhook network error")
+	}
+	defer res.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusAccepted {
+		return errors.New("OpenBot webhook rejected event")
+	}
+	return nil
 }
 
 // runWorker polls the feed and drains the job queue. The poll ticker is recreated when pollIntervalMinutes changes.

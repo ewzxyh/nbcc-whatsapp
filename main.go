@@ -22,12 +22,14 @@ var groupJIDPattern = regexp.MustCompile(`^\d{5,25}(?:-\d{5,20})?@g\.us$`)
 
 // Config holds infrastructure and the initial fixed admin identity. Runtime Settings are edited in /admin.
 type Config struct {
-	ListenAddr     string
-	StatePath      string
-	WebDir         string
-	TrustedProxyIP net.IP
-	AdminEmail     string
-	SentryDSN      string
+	ListenAddr           string
+	StatePath            string
+	WebDir               string
+	TrustedProxyIP       net.IP
+	AdminEmail           string
+	SentryDSN            string
+	OpenBotWebhookURL    string
+	OpenBotWebhookSecret string
 }
 
 func envOr(key, fallback string) string {
@@ -39,12 +41,14 @@ func envOr(key, fallback string) string {
 
 func loadConfig() Config {
 	return Config{
-		ListenAddr:     envOr("LISTEN_ADDR", ":8080"),
-		StatePath:      envOr("STATE_PATH", "data/state.json"),
-		WebDir:         envOr("WEB_DIR", "web/dist"),
-		TrustedProxyIP: net.ParseIP(os.Getenv("TRUSTED_PROXY_IP")),
-		AdminEmail:     os.Getenv("ADMIN_EMAIL"),
-		SentryDSN:      os.Getenv("SENTRY_DSN"),
+		ListenAddr:           envOr("LISTEN_ADDR", ":8080"),
+		StatePath:            envOr("STATE_PATH", "data/state.json"),
+		WebDir:               envOr("WEB_DIR", "web/dist"),
+		TrustedProxyIP:       net.ParseIP(os.Getenv("TRUSTED_PROXY_IP")),
+		AdminEmail:           os.Getenv("ADMIN_EMAIL"),
+		SentryDSN:            os.Getenv("SENTRY_DSN"),
+		OpenBotWebhookURL:    strings.TrimSpace(os.Getenv("OPENBOT_WEBHOOK_URL")),
+		OpenBotWebhookSecret: strings.TrimSpace(os.Getenv("OPENBOT_WEBHOOK_SECRET")),
 	}
 }
 
