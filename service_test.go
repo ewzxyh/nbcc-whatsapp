@@ -11,7 +11,9 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf16"
 )
@@ -311,6 +313,112 @@ func TestWorkerRecreatesPollTickerWhenIntervalChanges(t *testing.T) {
 	expectTicker(t, events, 2*time.Minute)
 	h.settingsPatch(map[string]any{"pollIntervalMinutes": 7})
 	expectTicker(t, events, 7*time.Minute)
+}
+
+func (h *testHarness) workerOutcome(source string) (string, bool) {
+	h.app.errs.mu.Lock()
+	defer h.app.errs.mu.Unlock()
+	msg, ran := h.app.errs.last[source]
+	return msg, ran
+}
+
+func TestMonitorFeedRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		status         int
+		recover, retry bool
+	}{
+		{"timeout then success", 0, true, true},
+		{"persistent timeout", 0, false, true},
+		{"connection dropped", -1, true, true},
+		{"temporary outage", 503, true, true},
+		{"service asks to wait", 503, false, false},
+		{"invalid access", 403, false, false},
+		{"upstream backoff", 429, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				var calls atomic.Int32
+				h.app.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+					if calls.Add(1) > 1 && tc.recover {
+						return h.up.RoundTrip(r)
+					}
+					if tc.status == 0 {
+						return nil, context.DeadlineExceeded
+					}
+					if tc.status == -1 {
+						return nil, io.EOF
+					}
+					res := testResponse(tc.status, "unavailable")
+					if tc.status == 503 && !tc.retry {
+						res.Header.Set("Retry-After", "120")
+					}
+					return res, nil
+				})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				go h.app.runWorker(ctx)
+				synctest.Wait()
+				time.Sleep(14 * time.Second)
+				synctest.Wait()
+				if msg, reported := h.workerOutcome("feed check"); calls.Load() != 1 || reported == tc.retry {
+					t.Fatalf("before retry: calls=%d reported=%t error=%q", calls.Load(), reported, msg)
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				want := int32(1)
+				if tc.retry {
+					want++
+				}
+				msg, checked := h.workerOutcome("feed check")
+				if calls.Load() != want || !checked || (msg == "") != tc.recover {
+					t.Fatalf("after retry: calls=%d checked=%t error=%q", calls.Load(), checked, msg)
+				}
+				_, code := h.app.status.snapshot()
+				if (code == "") != tc.recover || (len(h.app.monitorRaw) > 0) != tc.recover {
+					t.Fatal("check status or saved agenda disagrees with actual recovery")
+				}
+				if tc.status == 0 && !tc.recover && msg != "NBCC feed timeout" {
+					t.Fatal("timeout should be distinguishable from other network failures")
+				}
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				if calls.Load() != want || strings.Contains(h.logs.String(), "SENTINEL") {
+					t.Fatal("unbounded retries or secret in log")
+				}
+			})
+		})
+	}
+}
+
+func TestMonitorSettingsChangeReplacesRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.up.feedFail = true
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go h.app.runWorker(ctx)
+		synctest.Wait()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if _, ran := h.workerOutcome("queue"); !ran {
+			t.Fatal("the retry wait blocked the queue")
+		}
+		h.up.mu.Lock()
+		h.up.feedFail = false
+		h.up.mu.Unlock()
+		h.settingsPatch(map[string]any{"pollIntervalMinutes": 15})
+		synctest.Wait()
+		if _, hits := h.up.snapshot(); hits != 2 || len(h.app.monitorRaw) == 0 {
+			t.Fatal("settings change should refresh immediately")
+		}
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		if posts, hits := h.up.snapshot(); hits != 2 || posts != 0 {
+			t.Fatalf("obsolete retry ran: hits=%d posts=%d", hits, posts)
+		}
+	})
 }
 
 const uiContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"

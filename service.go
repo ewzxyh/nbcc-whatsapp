@@ -77,7 +77,11 @@ func (r *runtimeStatus) snapshot() (time.Time, string) {
 	return r.lastCheckAt, code
 }
 
-// fetchFeed returns the raw upstream feed. Errors are generic and never include the feed URL.
+type transientFeedError string
+
+func (e transientFeedError) Error() string { return string(e) }
+
+// Never wrap transport errors: their messages can include the private calendar URL.
 func (a *App) fetchFeed(ctx context.Context, feedURL string) ([]byte, error) {
 	if feedURL == "" {
 		return nil, errors.New("NBCC feed is not configured")
@@ -89,15 +93,31 @@ func (a *App) fetchFeed(ctx context.Context, feedURL string) ([]byte, error) {
 	r.Header.Set("Accept", "text/calendar")
 	res, err := a.client.Do(r)
 	if err != nil {
-		return nil, errors.New("NBCC feed network error")
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+			return nil, transientFeedError("NBCC feed timeout")
+		}
+		return nil, transientFeedError("NBCC feed network error")
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		return nil, errors.New("NBCC feed is unavailable")
+		msg := "NBCC feed HTTP " + strconv.Itoa(res.StatusCode)
+		switch res.StatusCode {
+		case 408, 500, 502, 503, 504:
+			if res.Header.Get("Retry-After") == "" {
+				return nil, transientFeedError(msg)
+			}
+		}
+		return nil, errors.New(msg)
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, (8<<20)+1))
-	if err != nil || len(raw) > 8<<20 {
-		return nil, errors.New("NBCC feed cannot be read or is too large")
+	if err != nil {
+		return nil, transientFeedError("NBCC feed read interrupted")
+	}
+	if len(raw) > 8<<20 {
+		return nil, errors.New("NBCC feed is too large")
 	}
 	return raw, nil
 }
@@ -374,32 +394,51 @@ func (a *App) runWorker(ctx context.Context) {
 	poll := time.NewTicker(interval)
 	defer func() { poll.Stop() }()
 	a.pollTickerCreated(interval)
-	check := func() {
+	var retry <-chan time.Time
+	check := func(retrying bool) {
+		retry = nil
 		if !a.settings.current().feedConfigured() {
 			a.status.recordCheck(a.now(), "not_configured")
 			return
 		}
 		changed, queued, err := a.check(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if _, transient := err.(transientFeedError); transient && !retrying {
+			// Keep draining jobs and accepting new settings while waiting for the second GET.
+			const delay = 15 * time.Second
+			retry = time.After(delay)
+			log.Printf("feed check: retry_in=%s reason=%q", delay, err)
+			return
+		}
 		a.errs.note("feed check", err)
+		if retrying && err == nil {
+			log.Print("feed check: recovered on retry")
+		}
 		if err == nil && changed {
 			log.Printf("feed changed; queued=%t send_enabled=%t", queued, a.settings.current().SendEnabled)
 		}
 	}
-	check()
+	check(false)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-a.settings.changedCh():
-			check()
+			check(false)
 			if next := a.settings.current().pollInterval(); next != interval {
 				poll.Stop()
 				interval = next
 				poll = time.NewTicker(interval)
 				a.pollTickerCreated(interval)
 			}
+		case <-retry:
+			check(true)
 		case <-poll.C:
-			check()
+			if retry == nil {
+				check(false)
+			}
 		case <-jobs.C:
 			a.errs.note("schedule", a.schedule(ctx))
 			if ran, err := a.pollCommands(ctx); ran {

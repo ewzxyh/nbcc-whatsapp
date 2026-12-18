@@ -7,6 +7,7 @@ A Go service that reads a private NBCC Brightspace calendar feed, formats an Eng
 ## Behavior
 
 - Checks the calendar every `pollIntervalMinutes` (default 5) for event changes.
+- The monitor retries a failed calendar read once after 15 seconds for connection failures, timeouts, interrupted downloads and HTTP 408, 500, 502, 503 or 504 without `Retry-After`. The WhatsApp queue keeps running during the wait. A successful retry avoids a GlitchTip incident. A second failure or a non-retryable error is reported immediately when reporting is configured. The calendar URL is never logged.
 - While sending is off, establishes and updates a baseline. Enabling sending queues the current agenda.
 - Compares the activities actually displayed, ignoring regenerated timestamps, event order, campus events and changes outside the window. Activities entering or leaving the window at midnight, or reaching their Due deadline during the day, are changes too.
 - Lists only academic activities with a future **Due** deadline from **today through today + 14 days, inclusive**, using `America/Halifax`. A deadline that has already passed, including earlier today, is excluded even if access closes later. Availability dates are not used as delivery deadlines; activities without Due are excluded from WhatsApp messages. The public calendar still includes their availability phases.
